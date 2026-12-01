@@ -1,5 +1,6 @@
 import { configPlataforma } from "@/lib/platform-settings";
 import { apenasDigitos } from "@/lib/phone";
+import { registrarAlertaAdmin } from "@/lib/alertas-admin";
 
 /**
  * Direct Data (apiv3.directd.com.br) — de onde vem o celular do sócio.
@@ -43,6 +44,30 @@ export class ErroDirectData extends Error {
   }
 }
 
+/**
+ * A Direct Data não tem consulta de saldo pela API (só no painel), então o
+ * aviso sai quando ela recusa por falta de saldo (ou por token/IP), que é
+ * quando a busca do celular do sócio para para os clientes. No máximo um
+ * aviso por tipo por dia (a chave leva a data).
+ */
+async function avisarAdmin(tipo: "sem-saldo" | "recusado", mensagem: string): Promise<void> {
+  const dia = new Date().toLocaleDateString("sv-SE", { timeZone: "America/Sao_Paulo" });
+  const semSaldo = tipo === "sem-saldo";
+  await registrarAlertaAdmin({
+    chave: `directd:${tipo}:${dia}`,
+    nivel: "critico",
+    titulo: semSaldo ? "Direct Data sem saldo: celular do sócio parado" : "Direct Data recusou as consultas: celular do sócio parado",
+    mensagem:
+      (semSaldo
+        ? "O saldo da Direct Data acabou e as consultas de sócios e celular do sócio estão sendo recusadas. "
+        : "A Direct Data está recusando as consultas (token inválido, IP não liberado ou produto fora do plano). ") +
+      `Até resolver, os enriquecimentos e as automações que buscam o celular do sócio param para os clientes. Resposta da Direct Data: "${mensagem}". ` +
+      (semSaldo ? "Adicione saldo no painel da Direct Data." : "Confira o token em Administração → Chaves e integrações e o cadastro na Direct Data.") +
+      " Os clientes não veem este aviso.",
+    link: "https://www.directd.com.br",
+  });
+}
+
 interface RespostaDirectData {
   metaDados?: { resultadoId?: number; resultado?: string; mensagem?: string };
   retorno?: unknown;
@@ -68,9 +93,11 @@ async function consultar(endpoint: string, params: Record<string, string>): Prom
 
   if (resp.ok && id === 1) return (json.retorno as Record<string, unknown>) ?? null;
   if (resp.status === 404 || id === 6) return null;
-  if (resp.status === 401 || resp.status === 403) {
-    // 401: token/IP; 403: saldo ou plano da conta da plataforma — vale para
-    // todas as consultas seguintes, então para o lote.
+  const semSaldo = id === 29 || resp.status === 402 || /saldo|cr[eé]dito/i.test(mensagem);
+  if (semSaldo || resp.status === 401 || resp.status === 403 || id === 3) {
+    // 401: token/IP; 403/29: saldo ou plano da conta da plataforma — vale
+    // para todas as consultas seguintes, então para o lote e avisa o admin.
+    await avisarAdmin(semSaldo ? "sem-saldo" : "recusado", mensagem);
     throw new ErroDirectData(`Serviço de consulta recusou o pedido: ${mensagem}`, true);
   }
   throw new ErroDirectData(`Serviço de consulta indisponível: ${mensagem}`, false);
