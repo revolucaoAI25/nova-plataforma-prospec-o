@@ -49,6 +49,10 @@ function QrDaInstancia({ instanceId, aoConectar }: { instanceId: string; aoConec
       const resp = await fetch(`/api/dispatch/instances/${instanceId}/qrcode`).catch(() => null);
       const d = await resp?.json().catch(() => null);
       if (!ativo) return;
+      if (d?.conectado) {
+        aoConectar();
+        return;
+      }
       if (d?.qrcode) {
         tentativas.current = 0;
         setQr(d.qrcode);
@@ -79,7 +83,14 @@ function QrDaInstancia({ instanceId, aoConectar }: { instanceId: string; aoConec
     };
   }, [instanceId, aoConectar]);
 
-  if (erro) return <Alert variant="destructive"><AlertDescription>{erro}</AlertDescription></Alert>;
+  if (erro) {
+    return (
+      <div className="flex flex-col gap-4">
+        <Alert variant="destructive"><AlertDescription>{erro}</AlertDescription></Alert>
+        <ConectarComCodigo instanceId={instanceId} />
+      </div>
+    );
+  }
   return (
     <div className="flex flex-col items-center gap-4">
       <div className="flex h-60 w-60 items-center justify-center rounded-2xl border border-border bg-white p-2">
@@ -95,6 +106,64 @@ function QrDaInstancia({ instanceId, aoConectar }: { instanceId: string; aoConec
         <li>2. Toque em <strong className="text-foreground">Aparelhos conectados → Conectar um aparelho</strong>.</li>
         <li>3. Aponte a câmera para o QR Code. Ele se renova sozinho.</li>
       </ol>
+      <ConectarComCodigo instanceId={instanceId} />
+    </div>
+  );
+}
+
+/**
+ * Alternativa ao QR: o WhatsApp gera a conexão por um código de 8 letras
+ * digitado no celular ("Conectar com número de telefone"). Ajuda quando a
+ * câmera não lê o QR ou o celular é o mesmo aparelho da tela.
+ */
+function ConectarComCodigo({ instanceId }: { instanceId: string }) {
+  const [aberto, setAberto] = useState(false);
+  const [numero, setNumero] = useState("");
+  const [codigo, setCodigo] = useState<string | null>(null);
+  const [pedindo, setPedindo] = useState(false);
+  const [erro, setErro] = useState<string | null>(null);
+
+  async function pedir(e: React.FormEvent) {
+    e.preventDefault();
+    setPedindo(true);
+    setErro(null);
+    const resp = await fetch(`/api/dispatch/instances/${instanceId}/qrcode?numero=${encodeURIComponent(numero)}`).catch(() => null);
+    const d = await resp?.json().catch(() => null);
+    setPedindo(false);
+    if (d?.pairingCode) setCodigo(String(d.pairingCode));
+    else setErro(d?.error ?? "O código não foi gerado. Confira o número (com DDD) e tente de novo.");
+  }
+
+  if (!aberto) {
+    return (
+      <button type="button" onClick={() => setAberto(true)} className="text-sm font-medium text-primary underline-offset-4 hover:underline">
+        Não consegue escanear? Conectar com um código
+      </button>
+    );
+  }
+  return (
+    <div className="flex w-full flex-col gap-3 rounded-xl border border-border p-3">
+      {codigo ? (
+        <>
+          <p className="text-center font-mono text-2xl font-semibold tracking-[0.2em] text-foreground">{codigo.length === 8 ? `${codigo.slice(0, 4)}-${codigo.slice(4)}` : codigo}</p>
+          <ol className="flex flex-col gap-1 text-sm text-muted-foreground">
+            <li>1. No celular, abra o WhatsApp e vá em <strong className="text-foreground">Aparelhos conectados → Conectar um aparelho</strong>.</li>
+            <li>2. Toque em <strong className="text-foreground">Conectar com número de telefone</strong>.</li>
+            <li>3. Digite o código acima. Esta janela avisa quando conectar.</li>
+          </ol>
+        </>
+      ) : (
+        <form onSubmit={pedir} className="flex flex-col gap-2">
+          <Label htmlFor={`codigo-numero-${instanceId}`}>Número que vai conectar (com DDD)</Label>
+          <div className="flex gap-2">
+            <Input id={`codigo-numero-${instanceId}`} inputMode="tel" value={numero} onChange={(e) => setNumero(e.target.value)} placeholder="Ex.: 31 99999-0000" required />
+            <Button type="submit" disabled={pedindo || numero.replace(/\D/g, "").length < 10}>
+              {pedindo ? <Loader2 className="h-4 w-4 animate-spin" /> : null} Gerar código
+            </Button>
+          </div>
+          {erro && <p className="text-xs text-destructive" role="alert">{erro}</p>}
+        </form>
+      )}
     </div>
   );
 }
@@ -220,6 +289,7 @@ export function NumerosWhatsapp({
   const instancias = instanciasIniciais.filter((i) => !removidos.has(i.id));
   const [qrAberto, setQrAberto] = useState<{ existente: string | null } | null>(null);
   const [oficialAberto, setOficialAberto] = useState(abrirOficial && oficial.disponivel);
+  const [erroRemover, setErroRemover] = useState<string | null>(null);
 
   // Números conectados antes da detecção de respostas: a checagem de status registra o webhook.
   useEffect(() => {
@@ -241,7 +311,13 @@ export function NumerosWhatsapp({
       destructive: true,
     });
     if (!ok) return;
-    await fetch(`/api/dispatch/instances/${inst.id}`, { method: "DELETE" });
+    const resp = await fetch(`/api/dispatch/instances/${inst.id}`, { method: "DELETE" }).catch(() => null);
+    if (!resp?.ok) {
+      const d = await resp?.json().catch(() => null);
+      setErroRemover(d?.error ?? "Não foi possível remover o número. Tente de novo.");
+      return;
+    }
+    setErroRemover(null);
     setRemovidos((atual) => new Set(atual).add(inst.id));
     atualizar();
   }
@@ -291,6 +367,7 @@ export function NumerosWhatsapp({
 
       <section className="flex flex-col gap-3">
         <h2 className="text-base font-semibold text-foreground">Seus números</h2>
+        {erroRemover && <Alert variant="destructive" role="alert"><AlertDescription>{erroRemover}</AlertDescription></Alert>}
         {instancias.length === 0 ? (
           <EmptyState icon={Smartphone} title="Nenhum número conectado ainda" description="Conecte um número acima para começar a disparar." className="rounded-2xl border border-dashed border-border py-10" />
         ) : (

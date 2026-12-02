@@ -53,7 +53,8 @@ export async function executarDisparoWhatsapp(ctx: FlowExecutorContext): Promise
     detalhe: {
       campaignId, ...resultado,
       ...(semTelefone.length ? { semTelefoneEscolhido: semTelefone.length } : {}),
-      aviso: avisoDaInscricao(String(campanha.status), aInscrever.length, resultado)
+      aviso: (!campanha.instance_id ? "A campanha está sem número de WhatsApp: os leads esperam na fila até você escolher um número na campanha." : undefined)
+        ?? avisoDaInscricao(String(campanha.status), aInscrever.length, resultado)
         ?? (semTelefone.length ? `${semTelefone.length} lead(s) ficaram de fora: ${motivoSem.toLowerCase()}.` : undefined),
     },
     contextoPatch: { campaignId },

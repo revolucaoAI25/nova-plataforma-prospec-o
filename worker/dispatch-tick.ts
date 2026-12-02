@@ -4,12 +4,15 @@ import {
   listarEtapas, proximaEtapa, marcarEnviado, marcarFalha, liberarProximoEnvio,
   listarCampanhasSheetWatchAtivas, listarCampanhasAutoTriggerAtivas, obterSheetWatcher,
   atualizarSheetWatcher, enrollTargets, buscarLeadsFiltro, atualizarCampanha, obterTemplateDb,
-  contarEnviosHojeInstancia, perfilComDisparoHabilitado,
+  contarEnviosHojeInstancia, perfilComDisparoHabilitado, devolverParaFila, atualizarInstancia, atualizarTemplateDb,
 } from "../src/lib/dispatch-db";
 import {
   enviarTexto as evolutionEnviarTexto, enviarMidia as evolutionEnviarMidia, configurarWebhookMensagens, urlWebhookEvolution,
+  motivoFalhaEnvio, versaoEvolution, evolutionConfigurado,
 } from "../src/lib/integrations/evolution-api";
-import { enviarTemplate as oficialEnviarTemplate } from "../src/lib/integrations/whatsapp-oficial";
+import { enviarTemplate as oficialEnviarTemplate, obterTemplate as obterTemplateMeta } from "../src/lib/integrations/whatsapp-oficial";
+import { sincronizarStatusInstancia } from "../src/lib/whatsapp-status";
+import { registrarAlertaAdmin } from "../src/lib/alertas-admin";
 import { lerValores } from "../src/lib/integrations/google-sheets";
 import { getProfile } from "../src/lib/credits";
 import { renderizarMensagem } from "../src/lib/mensagem";
@@ -39,16 +42,23 @@ async function enviarEtapaEvolution(instance: WhatsappInstanceRow, target: Dispa
   return { msgId: resp?.key?.id || "", corpoLog: texto, variante: escolha.variante };
 }
 
+/**
+ * A etapa ainda não pode sair pelo canal oficial (sem template, ou template
+ * em análise na Meta). Não é culpa do lead: ele espera na fila.
+ */
+class EtapaAguardando extends Error {}
+
 async function enviarEtapaOficial(sb: SupabaseClient, instance: WhatsappInstanceRow, target: DispatchTargetRow, step: CadenceStepRow) {
-  if (!step.template_id) throw new Error("Etapa sem template configurado — instância é do canal oficial.");
+  if (!step.template_id) throw new EtapaAguardando(`Etapa ${step.ordem} sem template da Meta: crie os templates na campanha.`);
   const template = await obterTemplateDb(sb, step.template_id);
-  if (!template) throw new Error("Template da etapa não encontrado (pode ter sido excluído).");
+  if (!template) throw new EtapaAguardando(`O template da etapa ${step.ordem} foi excluído: crie de novo na campanha.`);
   if (template.status_aprovacao !== "approved") {
-    throw new Error(`Template '${template.nome}' não está aprovado (status: ${template.status_aprovacao}).`);
+    throw new EtapaAguardando(`Template '${template.nome}' ainda não aprovado pela Meta (status: ${template.status_aprovacao}).`);
   }
 
   const leadSnapshot = (target.lead_snapshot as Record<string, unknown>) || {};
-  const parametros = (step.parametros_template || []).map((p) => renderizarMensagem(p, leadSnapshot));
+  // A Meta recusa parâmetro vazio: dado que faltou no lead vira um traço.
+  const parametros = (step.parametros_template || []).map((p) => renderizarMensagem(p, leadSnapshot).trim() || "-");
   const resp = await oficialEnviarTemplate(
     instance.token_oficial!, instance.phone_number_id!, target.telefone,
     template.nome_meta!, template.idioma || "pt_BR", parametros,
@@ -97,8 +107,25 @@ async function processarInstancia(sb: SupabaseClient, instance: WhatsappInstance
       : await enviarEtapaEvolution(instance, target, step);
     await marcarEnviado(sb, target, target.campaign_id, step, etapas, msgId, corpoLog, variante);
   } catch (e) {
-    log(`Falha ao enviar mensagem (target=${target.id}): ${(e as Error).message}`);
-    await marcarFalha(sb, target, target.campaign_id, step, (e as Error).message);
+    const msg = (e as Error).message;
+    if (e instanceof EtapaAguardando) {
+      // Template em análise: tenta de novo em 30 min, sem queimar o lead.
+      log(`Aguardando template (target=${target.id}): ${msg}`);
+      await devolverParaFila(sb, target, 30);
+      return;
+    }
+    if (instance.canal === "evolution" && motivoFalhaEnvio(e) === "instancia") {
+      // O problema é do número que envia (caiu, servidor fora do ar): o lead
+      // volta para a fila e o número é conferido. Antes, cada lead da fila
+      // virava "falhou", um a um, enquanto o número estava fora.
+      log(`Número ${instance.id} não conseguiu enviar (target=${target.id} volta para a fila): ${msg}`);
+      await devolverParaFila(sb, target, 10);
+      await conferirNumeroQueFalhou(sb, instance, log);
+      return;
+    }
+    log(`Falha ao enviar mensagem (target=${target.id}): ${msg}`);
+    const motivo = instance.canal === "evolution" && motivoFalhaEnvio(e) === "numero" ? "Este número não tem WhatsApp." : msg;
+    await marcarFalha(sb, target, target.campaign_id, step, motivo);
   }
 
   await liberarProximoEnvio(sb, instance.id, campanha.intervalo_min_seg, campanha.intervalo_max_seg);
@@ -164,6 +191,17 @@ async function processarAutoTrigger(sb: SupabaseClient, campanha: DispatchCampai
   log(`Campanha ${campanha.id} (auto_trigger): ${leads.length} lead(s) novo(s), ${resultado.inscritos} inscrito(s).`);
 }
 
+/** Depois de uma falha de envio: confere se o número caiu e segura novos envios por 5 minutos. */
+async function conferirNumeroQueFalhou(sb: SupabaseClient, instance: WhatsappInstanceRow, log: (msg: string) => void) {
+  await atualizarInstancia(sb, instance.id, { proximo_envio_liberado_em: new Date(Date.now() + 5 * 60_000).toISOString() });
+  try {
+    const { status } = await sincronizarStatusInstancia(sb, instance);
+    if (status !== "conectado") log(`Número ${instance.id} está ${status}: os envios esperam a reconexão em Números.`);
+  } catch (e) {
+    log(`Servidor de WhatsApp não respondeu ao conferir o número ${instance.id}: ${(e as Error).message}`);
+  }
+}
+
 /** Fila de envio — roda a cada TICK_SEGUNDOS. */
 export async function tickDispatch(sb: SupabaseClient, log: (msg: string) => void): Promise<void> {
   await requeueTravados(sb);
@@ -211,8 +249,120 @@ async function garantirWebhooks(sb: SupabaseClient, log: (msg: string) => void) 
   }
 }
 
+// ── Saúde dos números pelo QR Code ──────────────────────────────────
+// O status no banco só mudava quando alguém abria o QR na tela: um número
+// que caía seguia "conectado" e a fila insistia nele. A cada 5 minutos o
+// worker confere todos na Evolution (e liga as campanhas sem número quando
+// um volta). Se o servidor não responde, avisa o admin (uma vez por dia).
+const STATUS_A_CADA_MS = 5 * 60_000;
+const VERSAO_A_CADA_MS = 6 * 60 * 60_000;
+const VERSAO_MINIMA = [2, 3, 7];
+let ultimaConferenciaStatus = 0;
+let ultimaConferenciaVersao = 0;
+
+const diaSP = () => new Date().toLocaleDateString("sv-SE", { timeZone: "America/Sao_Paulo" });
+
+function versaoAntiga(v: string): boolean {
+  const partes = v.split(/[.-]/).map((x) => parseInt(x, 10) || 0);
+  for (let i = 0; i < VERSAO_MINIMA.length; i++) {
+    if ((partes[i] ?? 0) !== VERSAO_MINIMA[i]) return (partes[i] ?? 0) < VERSAO_MINIMA[i];
+  }
+  return false;
+}
+
+async function conferirNumerosEvolution(sb: SupabaseClient, log: (msg: string) => void) {
+  if (Date.now() - ultimaConferenciaStatus < STATUS_A_CADA_MS) return;
+  ultimaConferenciaStatus = Date.now();
+  if (!(await evolutionConfigurado())) return;
+
+  const { data } = await sb.from("whatsapp_instances").select("*").eq("canal", "evolution").not("evolution_instance_name", "is", null);
+  const instancias = (data as WhatsappInstanceRow[] | null) ?? [];
+  let falhasServidor = 0;
+  let ultimoErro = "";
+  for (const inst of instancias) {
+    try {
+      const antes = inst.status;
+      const { status, campanhasVinculadas } = await sincronizarStatusInstancia(sb, inst);
+      if (status !== antes) log(`Número ${inst.id}: ${antes} → ${status}.`);
+      if (campanhasVinculadas) log(`Número ${inst.id}: ${campanhasVinculadas} campanha(s) sem número passaram a usar este.`);
+    } catch (e) {
+      falhasServidor += 1;
+      ultimoErro = (e as Error).message;
+    }
+  }
+  if (instancias.length && falhasServidor === instancias.length) {
+    log(`Servidor de WhatsApp (QR Code) não respondeu: ${ultimoErro}`);
+    await registrarAlertaAdmin({
+      chave: `evolution:fora:${diaSP()}`,
+      nivel: "critico",
+      titulo: "WhatsApp pelo QR Code: o servidor da Evolution não responde",
+      mensagem:
+        `A plataforma não conseguiu falar com a Evolution para conferir nenhum dos ${instancias.length} número(s). Enquanto isso, nada sai pelos números do QR Code ` +
+        `(os leads esperam na fila, não são perdidos). Erro: ${ultimoErro.slice(0, 200)}. Confira se o serviço da Evolution está no ar e se a URL e a chave em ` +
+        "Administração → Chaves e integrações estão certas. Os clientes não veem este aviso.",
+    });
+  }
+
+  if (Date.now() - ultimaConferenciaVersao < VERSAO_A_CADA_MS) return;
+  ultimaConferenciaVersao = Date.now();
+  const versao = await versaoEvolution();
+  if (versao && versaoAntiga(versao)) {
+    log(`Evolution na versão ${versao}: abaixo da ${VERSAO_MINIMA.join(".")}.`);
+    await registrarAlertaAdmin({
+      chave: `evolution:versao:${versao}`,
+      nivel: "aviso",
+      titulo: `Atualize a Evolution (está na ${versao})`,
+      mensagem:
+        `O servidor de WhatsApp pelo QR Code está na versão ${versao}. Versões antes da ${VERSAO_MINIMA.join(".")} têm dois problemas conhecidos: o QR Code às vezes não ` +
+        "gera ou não conecta, e as respostas de muitos contatos chegam sem o telefone (identificador novo do WhatsApp), então o lead não sai da cadência. " +
+        "Atualize a imagem da Evolution para a versão mais nova e reinicie o serviço. Os clientes não veem este aviso.",
+      link: "https://github.com/EvolutionAPI/evolution-api/releases",
+    });
+  }
+}
+
+// Templates enviados para a Meta ficavam "pendentes" até alguém abrir a
+// tela de templates. A cada 10 minutos o worker consulta os pendentes, para
+// a campanha começar a enviar assim que a Meta aprovar.
+const TEMPLATES_A_CADA_MS = 10 * 60_000;
+let ultimaConferenciaTemplates = 0;
+
+async function sincronizarTemplatesPendentes(sb: SupabaseClient, log: (msg: string) => void) {
+  if (Date.now() - ultimaConferenciaTemplates < TEMPLATES_A_CADA_MS) return;
+  ultimaConferenciaTemplates = Date.now();
+  const { data } = await sb
+    .from("message_templates")
+    .select("id, nome, instance_id, meta_template_id, status_aprovacao")
+    .in("status_aprovacao", ["pending", "in_appeal", "pending_deletion"])
+    .not("meta_template_id", "is", null)
+    .not("instance_id", "is", null)
+    .limit(200);
+  const pendentes = (data ?? []) as { id: string; nome: string; instance_id: string; meta_template_id: string; status_aprovacao: string }[];
+  const tokens = new Map<string, string | null>();
+  for (const t of pendentes) {
+    if (!tokens.has(t.instance_id)) {
+      const { data: inst } = await sb.from("whatsapp_instances").select("token_oficial").eq("id", t.instance_id).maybeSingle();
+      tokens.set(t.instance_id, (inst as { token_oficial?: string | null } | null)?.token_oficial ?? null);
+    }
+    const token = tokens.get(t.instance_id);
+    if (!token) continue;
+    try {
+      const meta = await obterTemplateMeta(token, t.meta_template_id);
+      const status = String(meta.status || "").toLowerCase();
+      if (status && status !== t.status_aprovacao) {
+        await atualizarTemplateDb(sb, t.id, { status_aprovacao: status });
+        log(`Template '${t.nome}': ${t.status_aprovacao} → ${status}.`);
+      }
+    } catch (e) {
+      log(`Não consultou o template ${t.id} na Meta: ${(e as Error).message}`);
+    }
+  }
+}
+
 /** Scan lento de sheet_watch + auto_trigger — roda a cada SHEET_WATCH_INTERVALO_SEGUNDOS. */
 export async function tickSheetWatchAndAutoTrigger(sb: SupabaseClient, log: (msg: string) => void): Promise<void> {
+  await conferirNumerosEvolution(sb, log).catch((e) => log(`conferirNumerosEvolution: ${(e as Error).message}`));
+  await sincronizarTemplatesPendentes(sb, log).catch((e) => log(`sincronizarTemplatesPendentes: ${(e as Error).message}`));
   await garantirWebhooks(sb, log).catch((e) => log(`garantirWebhooks: ${(e as Error).message}`));
   for (const campanha of await listarCampanhasSheetWatchAtivas(sb)) {
     try {

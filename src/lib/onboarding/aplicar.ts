@@ -1,4 +1,5 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { criarTemplatesDaCampanha } from "@/lib/templates-oficial";
 import { criarFunil, listarColunas, type ColunaNova } from "@/lib/funil-db";
 import { statusConexoes, type ConexaoId } from "@/lib/conexoes";
 import type { AutomationFlowRow, Json, Profile } from "@/lib/database.types";
@@ -303,10 +304,11 @@ export async function checklistDoPlano(
 
 async function primeiroRecursoConectado(sb: SupabaseClient, userId: string, canal: CanalDisparo): Promise<string | null> {
   if (canal === "whatsapp") {
-    // Campanha com texto livre só roda no canal não-oficial — o oficial
-    // exige template aprovado pela Meta.
-    const { data } = await sb.from("whatsapp_instances").select("id").eq("user_id", userId).eq("status", "conectado").eq("canal", "evolution").limit(1);
-    return data?.[0]?.id ?? null;
+    // Prefere o número pelo QR Code (envia o texto da cadência como está).
+    // Sem ele, usa o oficial: as etapas viram templates da Meta no play.
+    const { data } = await sb.from("whatsapp_instances").select("id, canal").eq("user_id", userId).eq("status", "conectado");
+    const lista = (data ?? []) as { id: string; canal: string }[];
+    return (lista.find((i) => i.canal === "evolution") ?? lista.find((i) => i.canal === "oficial"))?.id ?? null;
   }
   if (canal === "email") {
     const { data } = await sb.from("email_senders").select("id").eq("user_id", userId).eq("ativo", true).limit(1);
@@ -328,12 +330,22 @@ export async function ativarPlano(sb: SupabaseClient, profile: Profile, plano: P
     const campanha = data as Record<string, unknown> | null;
     if (!campanha) throw new Error(`A campanha de ${canal} desta sugestão foi removida.`);
     const campos: Record<string, unknown> = { status: "ativa" };
-    if (!campanha[COLUNA_VINCULO[canal]]) {
-      const recurso = await primeiroRecursoConectado(sb, profile.id, canal);
-      if (!recurso) throw new Error(`Nenhum ${canal === "whatsapp" ? "número de WhatsApp (não oficial)" : canal === "email" ? "remetente de e-mail" : "conta do LinkedIn"} conectado.`);
-      campos[COLUNA_VINCULO[canal]] = recurso;
+    let vinculo = campanha[COLUNA_VINCULO[canal]] as string | null;
+    if (!vinculo) {
+      vinculo = await primeiroRecursoConectado(sb, profile.id, canal);
+      if (!vinculo) throw new Error(`Nenhum ${canal === "whatsapp" ? "número de WhatsApp" : canal === "email" ? "remetente de e-mail" : "conta do LinkedIn"} conectado.`);
+      campos[COLUNA_VINCULO[canal]] = vinculo;
     }
     await sb.from(TABELA_CAMPANHA[canal]).update(campos).eq("id", campaignId);
+    if (canal === "whatsapp") {
+      // Número da API oficial: cada etapa precisa de template aprovado pela
+      // Meta. Cria e manda para análise; a etapa sai quando for aprovada.
+      const { data: inst } = await sb.from("whatsapp_instances").select("canal").eq("id", vinculo).maybeSingle();
+      if ((inst as { canal?: string } | null)?.canal === "oficial") {
+        const r = await criarTemplatesDaCampanha(sb, profile.id, campaignId, vinculo);
+        if (r.erros.length) console.error("[onboarding] templates da campanha", campaignId, r.erros);
+      }
+    }
   }
 
   await sb.from("automation_flows").update({ ativo: true }).eq("id", aplicacao.flow_id);

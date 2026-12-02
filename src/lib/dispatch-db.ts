@@ -114,8 +114,30 @@ export async function contarEnviosHojeInstancia(sb: SupabaseClient, instanceId: 
 }
 
 export async function deletarInstancia(sb: SupabaseClient, instanceId: string) {
+  // Solta os vínculos antes (sem a migration 0052 o banco recusava a
+  // exclusão de um número usado por campanha ou template).
+  await sb.from("dispatch_campaigns").update({ instance_id: null }).eq("instance_id", instanceId);
+  await sb.from("message_templates").update({ instance_id: null }).eq("instance_id", instanceId);
+  await sb.from("oficial_connection_requests").update({ instance_id: null }).eq("instance_id", instanceId);
   const { error } = await sb.from("whatsapp_instances").delete().eq("id", instanceId);
+  if (error) console.error("[dispatch] número não removido", instanceId, error.message);
   return !error;
+}
+
+/**
+ * Campanhas de WhatsApp da pessoa que estão sem número (criadas pela
+ * estratégia antes de conectar, ou cujo número foi removido) passam a usar
+ * este. Só número pelo QR Code: o oficial exige templates aprovados, então
+ * é escolhido na própria campanha. Retorna quantas foram ligadas.
+ */
+export async function vincularCampanhasSemNumero(sb: SupabaseClient, userId: string, instanceId: string): Promise<number> {
+  const { data } = await sb
+    .from("dispatch_campaigns")
+    .update({ instance_id: instanceId })
+    .eq("user_id", userId)
+    .is("instance_id", null)
+    .select("id");
+  return data?.length ?? 0;
 }
 
 // ── Solicitações de conexão do canal oficial ────────────────────────────────
@@ -555,6 +577,17 @@ export async function marcarFalha(
     target_id: target.id, campaign_id: campaignId, step_id: step?.id || null,
     status: "erro", erro_msg: String(erroMsg).slice(0, 500), corpo_enviado: corpoEnviado,
   });
+}
+
+/**
+ * Devolve à fila um alvo reservado que não pôde ser enviado por um motivo
+ * que não é dele (número que envia caído, template ainda em análise): volta
+ * a "pendente" e tenta de novo depois de `minutos`, sem contar como falha.
+ */
+export async function devolverParaFila(sb: SupabaseClient, target: DispatchTargetRow, minutos: number) {
+  const depois = new Date(Date.now() + minutos * 60_000).toISOString();
+  const proxima = target.proxima_etapa_em && target.proxima_etapa_em > depois ? target.proxima_etapa_em : depois;
+  await sb.from("dispatch_targets").update({ status: "pendente", reservado_em: null, proxima_etapa_em: proxima }).eq("id", target.id);
 }
 
 /** Recupera alvos travados em 'enviando' há mais de `minutos` (crash mid-send) — entrega é 'pelo menos uma vez'. */

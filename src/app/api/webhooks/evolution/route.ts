@@ -14,8 +14,44 @@ import { pedidoDeSaida, registrarOptOutWhatsapp } from "@/lib/opt-out-whatsapp";
 // Sempre responde 200 pra evento ignorado: a Evolution reenvia em erro.
 
 interface MensagemEvolution {
-  key?: { remoteJid?: string; fromMe?: boolean; participant?: string };
-  message?: { conversation?: string; extendedTextMessage?: { text?: string } };
+  key?: {
+    remoteJid?: string;
+    // Desde 2025 o WhatsApp identifica muitos contatos por um "LID"
+    // (ex.: 123456789@lid) em vez do telefone. A Evolution 2.3.x manda o
+    // telefone num destes campos; sem eles a resposta não tinha como ser
+    // ligada ao lead e o lead seguia recebendo a cadência.
+    remoteJidAlt?: string;
+    senderPn?: string;
+    participant?: string;
+    participantAlt?: string;
+    fromMe?: boolean;
+  };
+  remoteJidAlt?: string;
+  senderPn?: string;
+  message?: {
+    conversation?: string;
+    extendedTextMessage?: { text?: string };
+    imageMessage?: { caption?: string };
+    videoMessage?: { caption?: string };
+    documentMessage?: { caption?: string };
+    buttonsResponseMessage?: { selectedDisplayText?: string };
+    listResponseMessage?: { title?: string };
+  };
+}
+
+/** Telefone de quem mandou: o JID de telefone (…@s.whatsapp.net) entre os campos que a Evolution manda; vazio em grupo. */
+function telefoneDoRemetente(m: MensagemEvolution): string {
+  const remoto = m.key?.remoteJid || "";
+  if (remoto.endsWith("@g.us") || remoto.endsWith("@broadcast") || remoto.endsWith("@newsletter")) return "";
+  const candidatos = [remoto, m.key?.remoteJidAlt, m.key?.senderPn, m.remoteJidAlt, m.senderPn, m.key?.participantAlt];
+  const jid = candidatos.find((c) => typeof c === "string" && c.endsWith("@s.whatsapp.net")) || "";
+  return jid.split("@")[0].split(":")[0];
+}
+
+function textoDaMensagem(m: MensagemEvolution): string {
+  const msg = m.message ?? {};
+  return msg.conversation || msg.extendedTextMessage?.text || msg.imageMessage?.caption || msg.videoMessage?.caption
+    || msg.documentMessage?.caption || msg.buttonsResponseMessage?.selectedDisplayText || msg.listResponseMessage?.title || "";
 }
 
 function mensagens(data: unknown): MensagemEvolution[] {
@@ -93,12 +129,15 @@ export async function POST(request: Request) {
 
   // Só mensagem recebida de conversa individual: ignora as que o próprio
   // número mandou (inclusive as da cadência), grupos e status.
-  const recebidas = mensagens(body.data)
-    .filter((m) => m.key?.fromMe === false && (m.key?.remoteJid || "").endsWith("@s.whatsapp.net"))
-    .map((m) => ({
-      numero: (m.key?.remoteJid || "").split("@")[0],
-      texto: m.message?.conversation || m.message?.extendedTextMessage?.text || "",
-    }));
+  const doLead = mensagens(body.data).filter((m) => m.key?.fromMe === false);
+  const recebidas = doLead
+    .map((m) => ({ numero: telefoneDoRemetente(m), texto: textoDaMensagem(m) }))
+    .filter((m) => m.numero);
+  const semTelefone = doLead.filter((m) => (m.key?.remoteJid || "").endsWith("@lid") && !telefoneDoRemetente(m));
+  if (semTelefone.length) {
+    // Evolution antiga (antes da 2.3.7) não manda o telefone junto do LID.
+    console.warn(`[webhook/evolution] ${semTelefone.length} resposta(s) só com LID, sem telefone (instância ${body.instance}). Atualize a Evolution para a 2.3.7 ou mais nova.`);
+  }
   const chaves = recebidas
     .map((m) => chaveTelefone(m.numero))
     .filter((c): c is string => Boolean(c));

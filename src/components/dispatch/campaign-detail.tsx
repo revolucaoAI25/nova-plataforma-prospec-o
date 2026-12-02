@@ -4,8 +4,9 @@ import { DicaVariaveis, inserirNoCursor } from "@/components/dispatch/dica-varia
 import { TODOS_OS_GRUPOS } from "@/components/flows/lead-field-reference";
 import { RitmoEnvioCard, VarianteBEditor, EscreverCadenciaDialog, aplicarCadenciaEscrita } from "@/components/dispatch/ritmo-cadencia";
 import { useRef, useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Plus, Trash2, Play, Pause, UserPlus, Sheet as SheetIcon, Activity, ListOrdered, Users, PenLine } from "lucide-react";
+import { Plus, Trash2, Play, Pause, UserPlus, Sheet as SheetIcon, Activity, ListOrdered, Users, PenLine, Loader2, BadgeCheck } from "lucide-react";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -31,6 +32,11 @@ import type {
 import { formatarDataHora } from "@/lib/datas";
 import { DESTINOS_TELEFONE, type DestinoTelefone } from "@/lib/phone";
 import { AvisoAcessoPlanilha, CampoPlanilha, type ValorPlanilha } from "@/components/sheets/campo-planilha";
+
+const ROTULO_TEMPLATE: Record<string, string> = {
+  approved: "aprovado", pending: "em análise na Meta", in_appeal: "em recurso na Meta", rejected: "reprovado (crie de novo)",
+  disabled: "desativado pela Meta", paused: "pausado pela Meta", rascunho: "não enviado", draft: "não enviado", excluido: "excluído",
+};
 
 const TARGET_STATUS_LABEL: Record<string, { label: string; variant: BadgeProps["variant"] }> = {
   pendente: { label: "Pendente", variant: "outline" },
@@ -186,8 +192,54 @@ export function CampaignDetail({
   const [manualLista, setManualLista] = useState("");
   const [enrolling, setEnrolling] = useState(false);
 
-  const instancia = instancias.find((i) => i.id === campanha.instance_id);
+  const [instanceId, setInstanceId] = useState(campanha.instance_id);
+  const [trocandoNumero, setTrocandoNumero] = useState(false);
+  const [criandoTemplates, setCriandoTemplates] = useState(false);
+  const [avisoNumero, setAvisoNumero] = useState<{ ok: boolean; msg: string } | null>(null);
+  const instancia = instancias.find((i) => i.id === instanceId);
   const canalOficial = instancia?.canal === "oficial";
+  // Canal oficial: situação do template de cada etapa (o envio da etapa espera a aprovação da Meta).
+  const statusTemplate = (e: CadenceStepRow) => (e.template_id ? templates.find((t) => t.id === e.template_id)?.status_aprovacao ?? "excluido" : null);
+  const etapasSemTemplate = canalOficial ? etapas.filter((e) => !e.template_id || ["rejected", "disabled", "paused", "excluido"].includes(statusTemplate(e) ?? "")) : [];
+  const etapasEmAnalise = canalOficial ? etapas.filter((e) => e.template_id && !["approved", "rejected", "disabled", "paused", "excluido"].includes(statusTemplate(e) ?? "")) : [];
+
+  async function trocarNumero(novoId: string) {
+    setTrocandoNumero(true);
+    setAvisoNumero(null);
+    const resp = await fetch(`/api/dispatch/campaigns/${campanha.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ instanceId: novoId }),
+    }).catch(() => null);
+    setTrocandoNumero(false);
+    if (!resp?.ok) {
+      const data = await resp?.json().catch(() => ({}));
+      setAvisoNumero({ ok: false, msg: data?.error ?? "Não foi possível trocar o número." });
+      return;
+    }
+    setInstanceId(novoId);
+    router.refresh();
+  }
+
+  async function criarTemplatesOficiais() {
+    setCriandoTemplates(true);
+    setAvisoNumero(null);
+    const resp = await fetch(`/api/dispatch/campaigns/${campanha.id}/templates-oficiais`, { method: "POST" }).catch(() => null);
+    const data = (await resp?.json().catch(() => ({}))) as { criados?: number; enviados?: number; erros?: { etapa: number; erro: string }[]; error?: string } | undefined;
+    setCriandoTemplates(false);
+    if (!resp?.ok && !data?.criados) {
+      setAvisoNumero({ ok: false, msg: data?.error ?? data?.erros?.map((e) => `Etapa ${e.etapa}: ${e.erro}`).join(" ") ?? "Não foi possível criar os templates." });
+      return;
+    }
+    const erros = data?.erros ?? [];
+    setAvisoNumero({
+      ok: !erros.length,
+      msg: `${data?.enviados ?? 0} template(s) enviado(s) para a análise da Meta. A campanha começa a enviar cada etapa assim que o template dela for aprovado (costuma levar de minutos a algumas horas).` +
+        (erros.length ? ` Atenção: ${erros.map((e) => `etapa ${e.etapa}: ${e.erro}`).join("; ")}` : ""),
+    });
+    await recarregarEtapas();
+    router.refresh();
+  }
   const templatesAprovados = templates.filter((t) => t.instance_id === instancia?.id && t.status_aprovacao === "approved");
 
   // Canal oficial não aceita texto livre — enviarEtapaOficial sempre exige
@@ -328,7 +380,7 @@ export function CampaignDetail({
         <CardHeader className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <CardTitle className="flex items-center gap-2 text-base"><Activity className="h-4 w-4 text-primary" /> Status</CardTitle>
-            <CardDescription>Instância: {instancia?.nome ?? "—"} {canalOficial && "· Canal oficial"}</CardDescription>
+            <CardDescription>{instancia ? `Enviando por ${instancia.nome}${canalOficial ? " · API oficial" : " · QR Code"}` : "Sem número escolhido"}</CardDescription>
           </div>
           <div className="flex items-center gap-2">
             <Badge variant={status === "ativa" ? "success" : "outline"}>{status}</Badge>
@@ -337,11 +389,56 @@ export function CampaignDetail({
             </Button>
           </div>
         </CardHeader>
-        {(!instancia || instancia.status !== "conectado") && (
-          <div className="px-6 pb-4">
-            <Alert variant="destructive"><AlertDescription>{instancia ? "O número desta campanha está desconectado: as mensagens ficam esperando até reconectar em Números." : "Esta campanha está sem número de WhatsApp (o que ela usava foi removido): nada é enviado."}</AlertDescription></Alert>
+        <div className="flex flex-col gap-3 px-6 pb-4">
+          <div className="flex flex-col gap-1.5 sm:max-w-md">
+            <Label htmlFor="numero-campanha">Número que envia</Label>
+            {instancias.length ? (
+              <Select value={instanceId ?? undefined} onValueChange={trocarNumero} disabled={trocandoNumero}>
+                <SelectTrigger id="numero-campanha"><SelectValue placeholder="Escolha o número" /></SelectTrigger>
+                <SelectContent>
+                  {instancias.map((i) => (
+                    <SelectItem key={i.id} value={i.id}>
+                      {i.nome} · {i.canal === "oficial" ? "API oficial" : "QR Code"}{i.status !== "conectado" ? " (desconectado)" : ""}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            ) : (
+              <p className="text-sm text-muted-foreground">Nenhum número conectado ainda. <Link href="/disparo/numeros" className="font-medium text-primary underline-offset-4 hover:underline">Conectar um número</Link></p>
+            )}
           </div>
-        )}
+          {!instancia && instancias.length > 0 && (
+            <Alert variant="destructive"><AlertDescription>Esta campanha está sem número: escolha acima por qual número ela envia. Até lá, nada é enviado.</AlertDescription></Alert>
+          )}
+          {instancia && instancia.status !== "conectado" && (
+            <Alert variant="destructive">
+              <AlertDescription>
+                O número {instancia.nome} está desconectado: as mensagens esperam na fila (ninguém é perdido) até ele voltar.{" "}
+                <Link href="/disparo/numeros" className="font-medium underline underline-offset-4">Reconectar em Números</Link> ou escolha outro número acima.
+              </AlertDescription>
+            </Alert>
+          )}
+          {canalOficial && etapas.length > 0 && (etapasSemTemplate.length > 0 || etapasEmAnalise.length > 0) && (
+            <Alert>
+              <AlertDescription className="flex flex-col gap-3">
+                <span>
+                  <b>A API oficial só envia mensagens com template aprovado pela Meta.</b>{" "}
+                  {etapasSemTemplate.length > 0
+                    ? `${etapasSemTemplate.length} de ${etapas.length} etapa(s) ainda estão em texto livre. Crie os templates a partir das mensagens da cadência: cada variável continua vindo do lead.`
+                    : `${etapasEmAnalise.length} etapa(s) com template em análise na Meta. Cada etapa começa a sair assim que o template dela for aprovado.`}
+                </span>
+                {etapasSemTemplate.length > 0 && (
+                  <Button type="button" size="sm" className="self-start" onClick={criarTemplatesOficiais} disabled={criandoTemplates}>
+                    {criandoTemplates ? <Loader2 className="h-4 w-4 animate-spin" /> : <BadgeCheck className="h-4 w-4" />} Criar templates da Meta a partir das mensagens
+                  </Button>
+                )}
+              </AlertDescription>
+            </Alert>
+          )}
+          {avisoNumero && (
+            <Alert variant={avisoNumero.ok ? "success" : "destructive"} role="status"><AlertDescription>{avisoNumero.msg}</AlertDescription></Alert>
+          )}
+        </div>
         <CardContent>
           <div className="flex flex-wrap gap-2">
             {Object.entries(stats).map(([k, v]) => (
@@ -380,7 +477,7 @@ export function CampaignDetail({
             <div key={e.id} className="flex items-start justify-between gap-3 rounded-xl border border-border p-3">
               <div className="flex min-w-0 flex-1 flex-col gap-1">
                 <p className="text-xs text-muted-foreground">
-                  Etapa {e.ordem} · {e.atraso_horas}h de atraso {e.template_id && "· via template"}
+                  Etapa {e.ordem} · {e.atraso_horas}h de atraso{e.template_id && canalOficial ? ` · template ${ROTULO_TEMPLATE[statusTemplate(e) ?? ""] ?? statusTemplate(e)}` : e.template_id ? " · via template" : ""}
                 </p>
                 <p className="whitespace-pre-wrap text-sm">{e.corpo_mensagem}</p>
                 {!e.template_id && (
