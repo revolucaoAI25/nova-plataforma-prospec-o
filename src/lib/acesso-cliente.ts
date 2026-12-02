@@ -11,8 +11,12 @@ import { cookies } from "next/headers";
  */
 export const COOKIE_ACESSO = "lm_acesso_suporte";
 export const COOKIE_VOLTA = "lm_acesso_volta";
-/** Tempo máximo de um acesso: depois disso a faixa some e é preciso entrar de novo. */
-export const DURACAO_ACESSO_S = 4 * 60 * 60;
+/**
+ * Os cookies do acesso precisam durar tanto quanto a sessão do cliente que
+ * o admin abriu: se sumissem antes, a faixa sumiria e o "sair" deslogaria o
+ * cliente em todos os aparelhos. O acesso termina no "Voltar para o admin".
+ */
+export const DURACAO_ACESSO_S = 30 * 24 * 60 * 60;
 
 export interface AcessoSuporte {
   /** Linha em acessos_suporte (null sem a migration 0051). */
