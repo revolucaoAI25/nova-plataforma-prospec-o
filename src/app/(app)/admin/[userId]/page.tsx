@@ -10,6 +10,7 @@ import { ContaTesteForm } from "@/components/admin/conta-teste-form";
 import { CondicaoPrecoForm } from "@/components/admin/condicao-preco-form";
 import { RecursosClienteForm } from "@/components/admin/recursos-cliente-form";
 import { SituacaoBadge } from "@/components/admin/situacao-badge";
+import { EntrarComoCliente } from "@/components/admin/entrar-como-cliente";
 import { DadosClienteForm } from "@/components/perfil/dados-cliente-form";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
@@ -57,13 +58,18 @@ export default async function AdminUserPage({ params }: { params: Promise<{ user
           ].filter(Boolean).join(" · ")
         }
         actions={
-          whatsapp ? (
-            <Button asChild variant="outline" size="sm">
-              <a href={`https://wa.me/${whatsapp}`} target="_blank" rel="noopener noreferrer">
-                <MessageCircle className="h-4 w-4" /> WhatsApp
-              </a>
-            </Button>
-          ) : undefined
+          <div className="flex flex-wrap items-start gap-2">
+            {whatsapp && (
+              <Button asChild variant="outline" size="sm">
+                <a href={`https://wa.me/${whatsapp}`} target="_blank" rel="noopener noreferrer">
+                  <MessageCircle className="h-4 w-4" /> WhatsApp
+                </a>
+              </Button>
+            )}
+            {target.role !== "admin" && userId !== user.id && (
+              <EntrarComoCliente userId={userId} nome={target.nome || target.empresa || target.email} />
+            )}
+          </div>
         }
       />
       <RecursosClienteForm

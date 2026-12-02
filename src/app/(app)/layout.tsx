@@ -13,6 +13,8 @@ import { motivoBloqueio } from "@/lib/acesso-regras";
 import { perfilParaTela } from "@/lib/perfil-tela";
 import { alertasAbertos } from "@/lib/alertas-admin";
 import { AlertasAdmin } from "@/components/admin/alertas-admin";
+import { acessoSuporteAtivo } from "@/lib/acesso-cliente";
+import { FaixaAcessoSuporte } from "@/components/layout/faixa-acesso-suporte";
 
 // Telas de dentro da plataforma: fora dos buscadores.
 export const metadata = { robots: { index: false, follow: false } };
@@ -26,6 +28,8 @@ export default async function AppLayout({ children }: { children: React.ReactNod
   if (!user) redirect("/login");
 
   const profile = await getProfile(supabase, user.id);
+  // Admin dentro da conta deste cliente pelo suporte (faixa no topo, sem tour).
+  const acessoSuporte = await acessoSuporteAtivo(user.id);
   if (!profile) {
     // Sessão válida mas sem linha em `profiles` (ex: usuário criado em
     // auth.users antes de rodar as migrations, ou RLS bloqueando a leitura).
@@ -38,7 +42,8 @@ export default async function AppLayout({ children }: { children: React.ReactNod
   // Contas de teste: checado a cada navegação, não só no login — bloqueia
   // em tempo real mesmo se o usuário já estava com a aba aberta quando o
   // prazo bateu (ver seção 5.2 do plano de reconstrução).
-  if (profile.conta_teste && profile.teste_expira_em && new Date(profile.teste_expira_em) <= new Date()) {
+  // No acesso de suporte não desloga: o admin precisa ver a conta como está.
+  if (!acessoSuporte && profile.conta_teste && profile.teste_expira_em && new Date(profile.teste_expira_em) <= new Date()) {
     await supabase.auth.signOut();
     redirect("/login?expirado=1");
   }
@@ -88,7 +93,14 @@ export default async function AppLayout({ children }: { children: React.ReactNod
           abaixo do conteúdo intrínseco — uma tabela larga (leads, usuários)
           empurra a página inteira pro lado em vez de rolar só por dentro. */}
       <div className="flex min-w-0 flex-1 flex-col transition-[padding-left] duration-200 lg:pl-[var(--app-sidebar-w)]">
-        <Topbar profile={perfilParaTela(profile)} diasRestantesTeste={teste?.diasRestantes ?? null} />
+        {acessoSuporte ? (
+          <div className="sticky top-0 z-20">
+            <FaixaAcessoSuporte nome={acessoSuporte.clienteNome} email={profile.email} />
+            <Topbar profile={perfilParaTela(profile)} diasRestantesTeste={teste?.diasRestantes ?? null} acessoSuporte />
+          </div>
+        ) : (
+          <Topbar profile={perfilParaTela(profile)} diasRestantesTeste={teste?.diasRestantes ?? null} />
+        )}
         <main className="min-w-0 flex-1 overflow-x-clip p-4 pb-[max(1rem,var(--guia-espaco,0px))] md:p-8 md:pb-[max(2rem,var(--guia-espaco,0px))]">
           {alertas.length > 0 && <AlertasAdmin alertas={alertas} />}
           {testeGratis && teste ? (
@@ -102,7 +114,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
       </div>
       {/* O guia leva à estratégia por IA, que fica bloqueada no teste grátis. */}
       {!testeGratis && !bloqueio && <GuiaFlutuante />}
-      {publicoTour && (
+      {publicoTour && !acessoSuporte && (
         <TourPlataforma
           publico={publicoTour}
           userId={profile.id}

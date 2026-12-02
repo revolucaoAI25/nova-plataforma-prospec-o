@@ -9,12 +9,17 @@ import { MobileNav } from "@/components/layout/mobile-nav";
 import { ThemeToggle } from "@/components/layout/theme-toggle";
 import type { Profile } from "@/lib/database.types";
 import { emTesteGratis } from "@/lib/teste-gratis-regras";
+import { voltarParaAdmin } from "@/components/layout/faixa-acesso-suporte";
 
-export function Topbar({ profile, diasRestantesTeste = null }: { profile: Profile; diasRestantesTeste?: number | null }) {
+export function Topbar({
+  profile, diasRestantesTeste = null, acessoSuporte = false,
+}: { profile: Profile; diasRestantesTeste?: number | null; acessoSuporte?: boolean }) {
   const router = useRouter();
   const testeGratis = emTesteGratis(profile);
 
   async function handleLogout() {
+    // Admin na conta de um cliente: "sair" volta para o admin, sem deslogar o cliente.
+    if (acessoSuporte) return voltarParaAdmin();
     const supabase = createClient();
     await supabase.auth.signOut();
     router.replace("/login");
