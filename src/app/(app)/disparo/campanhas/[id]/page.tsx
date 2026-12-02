@@ -8,6 +8,7 @@ import {
   listarTargetsCampanha,
   obterSheetWatcher,
   listarTemplatesDb,
+  motivosFalhaCampanha,
 } from "@/lib/dispatch-db";
 import { listarPesquisas } from "@/lib/db";
 import { CampaignDetail } from "@/components/dispatch/campaign-detail";
@@ -22,7 +23,7 @@ export default async function CampanhaDetailPage({ params }: { params: Promise<{
   const campanha = await obterCampanha(supabase, id);
   if (!campanha) notFound();
 
-  const [etapas, stats, instancias, pesquisas, targets, watcher, templates] = await Promise.all([
+  const [etapas, stats, instancias, pesquisas, targets, watcher, templates, motivosFalha] = await Promise.all([
     listarEtapas(supabase, id),
     statsCampanha(supabase, id),
     listarInstancias(supabase, user.id),
@@ -30,6 +31,7 @@ export default async function CampanhaDetailPage({ params }: { params: Promise<{
     listarTargetsCampanha(supabase, id),
     obterSheetWatcher(supabase, id),
     listarTemplatesDb(supabase, user.id),
+    motivosFalhaCampanha(supabase, id),
   ]);
 
   return (
@@ -44,6 +46,7 @@ export default async function CampanhaDetailPage({ params }: { params: Promise<{
         targetsIniciais={targets}
         watcherInicial={watcher}
         templates={templates}
+        motivosFalha={motivosFalha}
       />
     </div>
   );

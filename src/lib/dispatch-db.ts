@@ -512,6 +512,48 @@ export async function listarTargetsCampanha(sb: SupabaseClient, campaignId: stri
   return (data as DispatchTargetRow[]) || [];
 }
 
+/** Último erro de cada alvo que falhou na campanha (id do alvo → mensagem). */
+export async function motivosFalhaCampanha(sb: SupabaseClient, campaignId: string): Promise<Record<string, string>> {
+  const { data } = await sb
+    .from("dispatch_messages_log")
+    .select("target_id, erro_msg, enviado_em")
+    .eq("campaign_id", campaignId)
+    .eq("status", "erro")
+    .order("enviado_em", { ascending: false })
+    .limit(2000);
+  const motivos: Record<string, string> = {};
+  for (const l of (data ?? []) as { target_id: string; erro_msg: string | null }[]) {
+    if (!(l.target_id in motivos)) motivos[l.target_id] = l.erro_msg ?? "";
+  }
+  return motivos;
+}
+
+/** Erro que não adianta repetir: o destino não tem WhatsApp. */
+export function falhaDefinitiva(erro: string | undefined): boolean {
+  return /não tem WhatsApp|"exists"\s*:\s*false/i.test(erro ?? "");
+}
+
+/**
+ * Recoloca na fila quem falhou por um motivo que não era do lead (número
+ * que envia caído, template faltando, servidor fora do ar). Retoma da
+ * etapa em que parou. Quem não tem WhatsApp continua como falha.
+ */
+export async function retentarFalhas(sb: SupabaseClient, campaignId: string): Promise<{ recolocados: number; semWhatsapp: number }> {
+  const { data } = await sb.from("dispatch_targets").select("id").eq("campaign_id", campaignId).eq("status", "falhou");
+  const falhos = ((data ?? []) as { id: string }[]).map((t) => t.id);
+  if (!falhos.length) return { recolocados: 0, semWhatsapp: 0 };
+  const motivos = await motivosFalhaCampanha(sb, campaignId);
+  const recolocar = falhos.filter((id) => !falhaDefinitiva(motivos[id]));
+  for (let i = 0; i < recolocar.length; i += 200) {
+    await sb
+      .from("dispatch_targets")
+      .update({ status: "pendente", reservado_em: null, proxima_etapa_em: new Date().toISOString(), atualizado_em: new Date().toISOString() })
+      .in("id", recolocar.slice(i, i + 200))
+      .eq("status", "falhou");
+  }
+  return { recolocados: recolocar.length, semWhatsapp: falhos.length - recolocar.length };
+}
+
 export async function statsCampanha(sb: SupabaseClient, campaignId: string) {
   const targets = await listarTargetsCampanha(sb, campaignId);
   const stats: Record<string, number> = { total: targets.length, pendente: 0, enviando: 0, enviado: 0, concluido: 0, falhou: 0, removido: 0 };

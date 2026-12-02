@@ -33,6 +33,18 @@ import { formatarDataHora } from "@/lib/datas";
 import { DESTINOS_TELEFONE, type DestinoTelefone } from "@/lib/phone";
 import { AvisoAcessoPlanilha, CampoPlanilha, type ValorPlanilha } from "@/components/sheets/campo-planilha";
 
+/** Motivo de falha em linguagem de gente (o texto técnico fica no title). */
+function motivoAmigavel(erro: string | undefined): string {
+  const e = erro ?? "";
+  if (!e) return "";
+  if (/não tem WhatsApp|"exists"\s*:\s*false/i.test(e)) return "Número sem WhatsApp";
+  if (/template/i.test(e)) return "Faltava template aprovado (API oficial)";
+  if (/Serviço de WhatsApp|Connection Closed|fora do ar|does not exist|respondeu 5\d\d|respondeu 40[134]/i.test(e)) return "O número que envia estava desconectado";
+  if (/não está mais ativa/i.test(e)) return "Campanha pausada durante o envio";
+  if (/não está mais habilitado/i.test(e)) return "Disparo desabilitado na conta";
+  return e.length > 60 ? `${e.slice(0, 60)}…` : e;
+}
+
 const ROTULO_TEMPLATE: Record<string, string> = {
   approved: "aprovado", pending: "em análise na Meta", in_appeal: "em recurso na Meta", rejected: "reprovado (crie de novo)",
   disabled: "desativado pela Meta", paused: "pausado pela Meta", rascunho: "não enviado", draft: "não enviado", excluido: "excluído",
@@ -148,7 +160,9 @@ export function CampaignDetail({
   targetsIniciais,
   watcherInicial,
   templates,
+  motivosFalha = {},
 }: {
+  motivosFalha?: Record<string, string>;
   campanha: DispatchCampaignRow;
   etapasIniciais: CadenceStepRow[];
   statsIniciais: Record<string, number>;
@@ -165,6 +179,31 @@ export function CampaignDetail({
   const [stats, setStats] = useState(statsIniciais);
   const [targets, setTargets] = useState(targetsIniciais);
   const [removendoId, setRemovendoId] = useState<string | null>(null);
+  const [retentando, setRetentando] = useState(false);
+  const [avisoRetentar, setAvisoRetentar] = useState<{ ok: boolean; msg: string } | null>(null);
+  const falhos = targets.filter((t) => t.status === "falhou");
+  const falhosRecuperaveis = falhos.filter((t) => motivoAmigavel(motivosFalha[t.id]) !== "Número sem WhatsApp").length;
+
+  async function retentar() {
+    setRetentando(true);
+    setAvisoRetentar(null);
+    const resp = await fetch(`/api/dispatch/campaigns/${campanha.id}/retentar`, { method: "POST" }).catch(() => null);
+    const d = (await resp?.json().catch(() => null)) as { recolocados?: number; semWhatsapp?: number; error?: string } | null;
+    setRetentando(false);
+    if (!resp?.ok) {
+      setAvisoRetentar({ ok: false, msg: d?.error ?? "Não foi possível recolocar na fila." });
+      return;
+    }
+    setAvisoRetentar({
+      ok: true,
+      msg: `${d?.recolocados ?? 0} lead(s) voltaram para a fila e saem no próximo horário da campanha.` +
+        (d?.semWhatsapp ? (d.semWhatsapp === 1 ? " 1 continua como falha porque o número não tem WhatsApp." : ` ${d.semWhatsapp} continuam como falha porque os números não têm WhatsApp.`) : ""),
+    });
+    router.refresh();
+    const r = await fetch(`/api/dispatch/campaigns/${campanha.id}`).then((x) => x.json()).catch(() => null);
+    if (r?.stats) setStats(r.stats);
+    setTargets((prev) => prev.map((t) => (t.status === "falhou" && motivoAmigavel(motivosFalha[t.id]) !== "Número sem WhatsApp" ? { ...t, status: "pendente" } : t)));
+  }
   const [feedback, setFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
 
   async function removerAlvo(targetId: string) {
@@ -667,7 +706,18 @@ export function CampaignDetail({
           <CardTitle className="flex items-center gap-2 text-base"><Users className="h-4 w-4 text-primary" /> Alvos inscritos</CardTitle>
           <CardDescription>{targets.length} no total.</CardDescription>
         </CardHeader>
-        <CardContent>
+        <CardContent className="flex flex-col gap-4">
+          {falhosRecuperaveis > 0 && (
+            <Alert>
+              <AlertDescription className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <span>{falhosRecuperaveis} lead(s) falharam por um problema que não era deles (número desconectado, template faltando). Dá para tentar de novo, de onde pararam.</span>
+                <Button type="button" size="sm" onClick={retentar} disabled={retentando} className="shrink-0">
+                  {retentando ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />} Tentar de novo os que falharam
+                </Button>
+              </AlertDescription>
+            </Alert>
+          )}
+          {avisoRetentar && <Alert variant={avisoRetentar.ok ? "success" : "destructive"} role="status"><AlertDescription>{avisoRetentar.msg}</AlertDescription></Alert>}
           {targets.length === 0 ? (
             <EmptyState icon={Users} title="Nenhum alvo inscrito ainda" description="Inscreva leads de uma pesquisa do histórico ou colando uma lista." />
           ) : (
@@ -689,7 +739,12 @@ export function CampaignDetail({
                     <TableRow key={t.id}>
                       <TableCell className="max-w-[220px] truncate font-medium">{t.nome || "—"}</TableCell>
                       <TableCell>{t.telefone}</TableCell>
-                      <TableCell><Badge variant={s.variant}>{s.label}</Badge></TableCell>
+                      <TableCell>
+                        <Badge variant={s.variant}>{s.label}</Badge>
+                        {t.status === "falhou" && motivosFalha[t.id] && (
+                          <p className="mt-1 max-w-[240px] text-xs text-muted-foreground" title={motivosFalha[t.id]}>{motivoAmigavel(motivosFalha[t.id])}</p>
+                        )}
+                      </TableCell>
                       <TableCell>{formatarDataHora(t.proxima_etapa_em)}</TableCell>
                       <TableCell>
                         {removivel && (
